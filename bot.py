@@ -13928,6 +13928,54 @@ def memory_note() -> str:
     return ", ".join(parts) or "unknown"
 
 
+SMOKE_TEST_ODP = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+    'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" '
+    'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+    'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" office:version="1.2" '
+    'office:mimetype="application/vnd.oasis.opendocument.presentation"><office:body><office:presentation>'
+    '<draw:page draw:name="page1"><draw:frame svg:width="10cm" svg:height="3cm" svg:x="1cm" svg:y="1cm">'
+    '<draw:text-box><text:p>Hello</text:p></draw:text-box></draw:frame></draw:page>'
+    '</office:presentation></office:body></office:document>'
+)
+
+
+async def office_diagnostics(tool: str, work: Path, environment: dict, soffice) -> str:
+    """Is LibreOffice itself healthy on this server, or is it only this deck? (goes into the admin report)"""
+    lines = ["🔎 LibreOffice check"]
+
+    try:
+        result = await asyncio.to_thread(
+            lambda: subprocess.run([tool, "--version"], capture_output=True, text=True, timeout=90, env=environment)
+        )
+        lines.append(f"Version: {(result.stdout or result.stderr).strip()[:120] or 'no answer'}")
+    except Exception as error:
+        lines.append(f"Version: couldn't run it ({error})")
+
+    program_dir = Path(tool).resolve().parent
+    for label, library in (("Impress (slides)", "libsdlo.so"), ("Writer", "libswlo.so")):
+        lines.append(f"{label} component: {'found' if (program_dir / library).exists() else 'MISSING'}")
+
+    try:
+        listing = subprocess.run(["fc-list"], capture_output=True, text=True, timeout=30).stdout
+        lines.append(f"Fonts installed: {len([line for line in listing.splitlines() if line.strip()])}")
+    except Exception:
+        lines.append("Fonts installed: unknown (fc-list not available)")
+
+    try:
+        smoke = work / "smoke.fodp"
+        smoke.write_text(SMOKE_TEST_ODP, encoding="utf-8")
+        (work / "smoke.pdf").unlink(missing_ok=True)
+        stderr = await soffice(smoke, "pdf", "smoke")
+        worked = (work / "smoke.pdf").exists() and (work / "smoke.pdf").stat().st_size > 0
+        lines.append("Tiny test slide → PDF: " + ("✅ works (so it's something in this deck)" if worked else f"❌ FAILS ({pptx_error_line(stderr)}) — LibreOffice itself is broken on this server"))
+    except Exception as error:
+        lines.append(f"Tiny test slide → PDF: couldn't run ({error})")
+
+    return "\n".join(lines)
+
+
 async def pptx_convert_to_pdf(source: Path, out_dir: Path, report: list[str] | None = None) -> Path:
     """
     LibreOffice: slides.pptx -> slides.pdf (hidden slides included where this LibreOffice supports it).
@@ -13965,21 +14013,23 @@ async def pptx_convert_to_pdf(source: Path, out_dir: Path, report: list[str] | N
             variants[kind] = path
         return variants[kind]
 
+    explicit_filter = ["--infilter=Impress MS PowerPoint 2007 XML"]
     attempts = [
-        ("original", hidden_target), ("original", "pdf"),
-        ("lite", hidden_target), ("lite", "pdf"),
-        ("bare", "pdf"),
-        ("original", "odp"),
+        ("original", hidden_target, []), ("original", "pdf", []),
+        ("lite", hidden_target, []), ("lite", "pdf", []),
+        ("bare", "pdf", []),
+        ("original", "odp", []),
+        ("original", "pdf", explicit_filter),
     ]
     started = time.monotonic()
     last_error = ""
 
-    async def soffice(input_path: Path, target: str, tag: str) -> str:
+    async def soffice(input_path: Path, target: str, tag: str, extra: list[str] | None = None) -> str:
         profile = work / f"profile_{tag}"
         try:
             _code, stderr = await run_tool(
                 [tool, f"-env:UserInstallation={profile.resolve().as_uri()}", "--headless", "--norestore",
-                 "--nolockcheck", "--nologo", "--convert-to", target, "--outdir", str(work), str(input_path)],
+                 "--nolockcheck", "--nologo", *(extra or []), "--convert-to", target, "--outdir", str(work), str(input_path)],
                 PPTX_STEP_TIMEOUT, env=environment, own_group=True,
             )
         except RuntimeError as error:
@@ -13989,7 +14039,7 @@ async def pptx_convert_to_pdf(source: Path, out_dir: Path, report: list[str] | N
         return stderr
 
     try:
-        for number, (kind, target) in enumerate(attempts, 1):
+        for number, (kind, target, extra) in enumerate(attempts, 1):
             if time.monotonic() - started > PPTX_STEP_TIMEOUT * 1.5:
                 break
 
@@ -14000,7 +14050,7 @@ async def pptx_convert_to_pdf(source: Path, out_dir: Path, report: list[str] | N
 
             produced = work / "deck.pdf"
             produced.unlink(missing_ok=True)
-            stderr = await soffice(input_path, target, str(number))
+            stderr = await soffice(input_path, target, str(number), extra)
 
             if target == "odp":
                 odp = work / "deck.odp"
@@ -14023,9 +14073,13 @@ async def pptx_convert_to_pdf(source: Path, out_dir: Path, report: list[str] | N
 
             if report is not None:
                 report.append(
-                    f"❌ Attempt {number} ({kind} file, {'hidden slides' if target == hidden_target else target}): "
+                    f"❌ Attempt {number} ({kind} file, {'hidden slides' if target == hidden_target else target}"
+                    f"{', forced PowerPoint filter' if extra else ''}): "
                     f"{stderr.strip()[-250:] or '(no message)'}"
                 )
+
+        if report is not None:
+            report.append(await office_diagnostics(tool, work, environment, soffice))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
