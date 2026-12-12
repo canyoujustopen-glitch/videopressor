@@ -12492,7 +12492,7 @@ async def handle_pdf_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE
     await pdf_render(context.bot, chat_id, session)
 
 
-async def run_tool(command: list[str], timeout: float) -> tuple[int, str]:
+async def run_tool(command: list[str], timeout: float, env: dict | None = None, own_group: bool = False) -> tuple[int, str]:
     """Run an external program (low priority, with a time limit). Returns (exit code, stderr)."""
     if FFMPEG_NICE > 0 and shutil.which("nice"):
         command = ["nice", "-n", str(FFMPEG_NICE), *command]
@@ -12501,15 +12501,26 @@ async def run_tool(command: list[str], timeout: float) -> tuple[int, str]:
         *command,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
+        env=env,
+        start_new_session=own_group,
     )
+
+    def kill_all() -> None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            if own_group:
+                os.killpg(process.pid, signal.SIGKILL)   # soffice starts a second process (soffice.bin): kill both
+            else:
+                process.kill()
 
     try:
         _stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
     except asyncio.TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            process.kill()
+        kill_all()
         await process.wait()
         raise RuntimeError("it took too long and was stopped")
+    finally:
+        if own_group:
+            kill_all()   # nothing of LibreOffice may stay running in the background
 
     return process.returncode, stderr.decode(errors="replace")
 
@@ -13826,7 +13837,7 @@ async def pptx_concat(files: list[Path], output: Path, extra: list[str] | None =
         raise RuntimeError(pptx_error_line(stderr))
 
 
-def pptx_make_lite_copy(source: Path, target: Path) -> bool:
+def pptx_make_lite_copy(source: Path, target: Path, bare: bool = False) -> bool:
     """
     A copy of the .pptx WITHOUT its recordings / video clips / slide animations, used only to draw
     the slides. LibreOffice sometimes crashes (or runs out of memory) on decks that carry lots of
@@ -13837,11 +13848,19 @@ def pptx_make_lite_copy(source: Path, target: Path) -> bool:
         target.parent.mkdir(parents=True, exist_ok=True)
 
         with zipfile.ZipFile(source) as archive:
+            # bare=True also drops embedded objects, fonts, ink and ActiveX: the last resort when
+            # LibreOffice crashes on something inside the deck (only slide text and pictures are needed).
+            bare_prefixes = ("ppt/embeddings/", "ppt/fonts/", "ppt/ink/", "ppt/activeX/")
             dropped = {
                 info.filename for info in archive.infolist()
                 if not info.is_dir()
-                and (info.filename.startswith("ppt/media/") or info.filename.startswith("ppt/embeddings/"))
-                and Path(info.filename).suffix.lower() not in PPTX_NOT_AUDIO_EXTENSIONS
+                and (
+                    (bare and info.filename.startswith(bare_prefixes))
+                    or (
+                        (info.filename.startswith("ppt/media/") or info.filename.startswith("ppt/embeddings/"))
+                        and Path(info.filename).suffix.lower() not in PPTX_NOT_AUDIO_EXTENSIONS
+                    )
+                )
             }
             dropped_names = {posixpath.basename(name) for name in dropped}
             link_pattern = re.compile(r"<Relationship\b[^>]*?/>", re.DOTALL)
@@ -13851,6 +13870,7 @@ def pptx_make_lite_copy(source: Path, target: Path) -> bool:
                 re.compile(r"<p:sndAc>.*?</p:sndAc>", re.DOTALL),
                 re.compile(r"<p:timing\b.*?</p:timing>", re.DOTALL),
             ]
+            presentation_cleanups = [re.compile(r"<p:embeddedFontLst>.*?</p:embeddedFontLst>", re.DOTALL)] if bare else []
 
             with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as lite:
                 for info in archive.infolist():
@@ -13869,6 +13889,13 @@ def pptx_make_lite_copy(source: Path, target: Path) -> bool:
 
                         text = link_pattern.sub(keep_link, text)
                         data = text.encode("utf-8")
+                    elif info.filename == "ppt/presentation.xml" and presentation_cleanups:
+                        text = data.decode("utf-8", errors="replace")
+
+                        for pattern in presentation_cleanups:
+                            text = pattern.sub("", text)
+
+                        data = text.encode("utf-8")
                     elif re.fullmatch(r"ppt/(slides|slideLayouts|slideMasters|notesSlides)/[^/]+\.xml", info.filename):
                         text = data.decode("utf-8", errors="replace")
 
@@ -13886,53 +13913,126 @@ def pptx_make_lite_copy(source: Path, target: Path) -> bool:
         return False
 
 
-async def pptx_convert_to_pdf(source: Path, out_dir: Path) -> Path:
+def memory_note() -> str:
+    """Container memory, for the log when LibreOffice crashes (it can simply be out of RAM)."""
+    parts = []
+
+    for label, path in (("limit", "/sys/fs/cgroup/memory.max"), ("used", "/sys/fs/cgroup/memory.current"),
+                        ("limit", "/sys/fs/cgroup/memory/memory.limit_in_bytes"), ("used", "/sys/fs/cgroup/memory/memory.usage_in_bytes")):
+        try:
+            raw = Path(path).read_text().strip()
+            parts.append(f"{label} {format_size(int(raw))}" if raw.isdigit() else f"{label} {raw}")
+        except Exception:
+            continue
+
+    return ", ".join(parts) or "unknown"
+
+
+async def pptx_convert_to_pdf(source: Path, out_dir: Path, report: list[str] | None = None) -> Path:
     """
     LibreOffice: slides.pptx -> slides.pdf (hidden slides included where this LibreOffice supports it).
-    If LibreOffice crashes on the file, it is tried again with a fresh settings folder and then with
-    a lighter copy of the deck that has no embedded recordings.
+    `report` (optional) collects one line per failed attempt, so the caller can send them to the admin.
+
+    LibreOffice crashes on some decks, so it is tried several ways until one works:
+      the file as it is  ->  a copy without recordings/animations  ->  a bare copy (no embedded
+      objects/fonts)  ->  through an .odp file. Every try uses a plain file name (odd characters in a
+      name can upset it), a fresh settings folder and its own home folder, and nothing is left running.
     """
     tool = find_office_tool()
     if tool is None:
         raise RuntimeError(MSG_PPTX_NEED_OFFICE)
 
-    produced = out_dir / (source.stem + ".pdf")
-    lite_path = out_dir / "lite" / source.name
+    work = out_dir / "lo_work"
+    home = work / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    final = out_dir / (source.stem + ".pdf")
     hidden_target = 'pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"}}'
-    attempts = [(False, hidden_target), (False, "pdf"), (True, hidden_target), (True, "pdf")]
+    environment = {**os.environ, "HOME": str(home), "TMPDIR": str(work)}
+    variants: dict[str, Path] = {}
+
+    def variant_path(kind: str) -> Path | None:
+        if kind not in variants:
+            if kind == "original":
+                path = work / "deck.pptx"
+                try:
+                    shutil.copyfile(source, path)
+                except OSError:
+                    return None
+            else:
+                path = work / kind / "deck.pptx"
+                if not pptx_make_lite_copy(source, path, bare=(kind == "bare")):
+                    return None
+            variants[kind] = path
+        return variants[kind]
+
+    attempts = [
+        ("original", hidden_target), ("original", "pdf"),
+        ("lite", hidden_target), ("lite", "pdf"),
+        ("bare", "pdf"),
+        ("original", "odp"),
+    ]
+    started = time.monotonic()
     last_error = ""
 
-    for number, (use_lite, target) in enumerate(attempts):
-        input_path = source
-
-        if use_lite:
-            if not lite_path.exists() and not await asyncio.to_thread(pptx_make_lite_copy, source, lite_path):
-                break
-            input_path = lite_path
-
-        # A fresh settings folder every time: a crashed LibreOffice can leave a broken one behind.
-        profile_dir = out_dir / f"lo_profile_{number}"
-
+    async def soffice(input_path: Path, target: str, tag: str) -> str:
+        profile = work / f"profile_{tag}"
         try:
-            code, stderr = await run_tool(
-                [tool, f"-env:UserInstallation={profile_dir.resolve().as_uri()}", "--headless", "--norestore",
-                 "--nolockcheck", "--nologo", "--convert-to", target, "--outdir", str(out_dir), str(input_path)],
-                PPTX_STEP_TIMEOUT,
+            _code, stderr = await run_tool(
+                [tool, f"-env:UserInstallation={profile.resolve().as_uri()}", "--headless", "--norestore",
+                 "--nolockcheck", "--nologo", "--convert-to", target, "--outdir", str(work), str(input_path)],
+                PPTX_STEP_TIMEOUT, env=environment, own_group=True,
             )
         except RuntimeError as error:
-            code, stderr = -1, str(error)
+            stderr = str(error)
         finally:
-            shutil.rmtree(profile_dir, ignore_errors=True)
+            shutil.rmtree(profile, ignore_errors=True)
+        return stderr
 
-        if produced.exists() and produced.stat().st_size > 0:
-            shutil.rmtree(lite_path.parent, ignore_errors=True)
-            return produced
+    try:
+        for number, (kind, target) in enumerate(attempts, 1):
+            if time.monotonic() - started > PPTX_STEP_TIMEOUT * 1.5:
+                break
 
-        last_error = stderr
-        logger.warning("LibreOffice attempt %d (lite=%s) failed: %s", number + 1, use_lite, stderr.strip()[-300:])
+            input_path = await asyncio.to_thread(variant_path, kind)
 
-    shutil.rmtree(lite_path.parent, ignore_errors=True)
-    raise RuntimeError("LibreOffice couldn't convert it" + (f" ({pptx_error_line(last_error)})" if last_error.strip() else ""))
+            if input_path is None:
+                continue
+
+            produced = work / "deck.pdf"
+            produced.unlink(missing_ok=True)
+            stderr = await soffice(input_path, target, str(number))
+
+            if target == "odp":
+                odp = work / "deck.odp"
+                if odp.exists() and odp.stat().st_size > 0:
+                    stderr = await soffice(odp, "pdf", f"{number}b")
+                    odp.unlink(missing_ok=True)
+
+            if produced.exists() and produced.stat().st_size > 0:
+                shutil.move(str(produced), str(final))
+                logger.info("PPTX -> PDF worked on attempt %d (%s, %s).", number, kind, target[:12])
+
+                if report is not None:
+                    report.append(f"✅ Attempt {number} ({kind} file, {target[:12]}) worked.")
+
+                return final
+
+            last_error = stderr
+            logger.warning("LibreOffice attempt %d (%s, %s) failed: %s | memory: %s",
+                           number, kind, target[:12], stderr.strip()[-300:] or "(no message)", memory_note())
+
+            if report is not None:
+                report.append(
+                    f"❌ Attempt {number} ({kind} file, {'hidden slides' if target == hidden_target else target}): "
+                    f"{stderr.strip()[-250:] or '(no message)'}"
+                )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    raise RuntimeError(
+        "LibreOffice couldn't convert it" + (f" ({pptx_error_line(last_error)})" if last_error.strip() else "")
+        + ". Tip: in PowerPoint use File → Save As → PDF and send me the PDF."
+    )
 
 
 async def pptx_render_pages(pdf: Path, out_dir: Path) -> list[Path]:
@@ -14272,14 +14372,32 @@ async def run_pptx_job(query, context: ContextTypes.DEFAULT_TYPE, pending: dict,
         pdf_path: Path | None = None
 
         if need_pdf:
+            convert_report: list[str] = []
+
             try:
                 await post_status("📄 Converting the slides… (this can take a minute)")
-                pdf_path = await pptx_convert_to_pdf(source, work_dir)
+                pdf_path = await pptx_convert_to_pdf(source, work_dir, convert_report)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 logger.exception("PPTX -> PDF failed:")
                 failed.append(f"📄 PDF: {error}")
+                convert_report.append(f"Final error: {error}")
+
+            # Tell the admin (in DM) what LibreOffice said whenever an attempt failed.
+            if any(line.startswith("❌") for line in convert_report) or pdf_path is None:
+                with contextlib.suppress(Exception):
+                    await context.bot.send_message(
+                        chat_id=ADMIN_USER_ID,
+                        text=(
+                            "🛠 PowerPoint conversion report\n"
+                            f"File: {name[:80]} ({format_size(size)})\n"
+                            f"User id: {user_id}\n"
+                            f"Result: {'✅ worked in the end' if pdf_path is not None else '❌ every attempt failed'}\n"
+                            f"Server memory: {memory_note()}\n\n"
+                            + "\n\n".join(convert_report)
+                        )[:4000],
+                    )
 
             source.unlink(missing_ok=True)
 
