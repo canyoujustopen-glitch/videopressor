@@ -16,6 +16,7 @@ import difflib
 import inspect
 import re
 import itertools
+import base64
 import hashlib
 import io
 import zipfile
@@ -43,6 +44,7 @@ from telegram.constants import ChatAction
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
+    ExtBot,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -51,6 +53,174 @@ from telegram.ext import (
     ApplicationHandlerStop,
     filters,
 )
+
+# ============================================================
+# Rich text: every message is sent as Telegram HTML so headings are bold and tables
+# are neat monospace blocks. Plain texts are escaped automatically (nothing a user types
+# can break a message) and, if Telegram ever refuses the formatting, the same text is
+# sent again as plain text. Set RICH_TEXT=0 to switch all of this off.
+# ============================================================
+RICH_TEXT_ENABLED = os.getenv("RICH_TEXT", "1").strip().lower() not in ("0", "false", "no", "off", "")
+
+
+class RichText(str):
+    """Text that is already Telegram-HTML: it is sent as it is and not escaped again."""
+
+
+def rich_escape(text) -> RichText:
+    return RichText(html_escape(str(text), quote=False))
+
+
+def rich_bold(text) -> RichText:
+    return RichText(f"<b>{html_escape(str(text), quote=False)}</b>")
+
+
+def rich_join(*parts) -> RichText:
+    """Join texts; plain str parts are escaped (and headings made bold), RichText parts are kept."""
+    return RichText("".join(part if isinstance(part, RichText) else auto_rich(part) for part in parts))
+
+
+def rich_table(rows, headers=None) -> RichText:
+    """A monospace table. Cell text is shown exactly as given (sizes, numbers... keep their look)."""
+    table = ([[str(cell) for cell in headers]] if headers else []) + [[str(cell) for cell in row] for row in rows]
+    columns = len(table[0])
+    widths = [max(len(row[index]) for row in table) for index in range(columns)]
+
+    def line(row):
+        return " │ ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
+
+    lines = [line(row) for row in table]
+
+    if headers:
+        lines.insert(1, "─┼─".join("─" * width for width in widths))
+
+    return RichText("<pre>" + html_escape("\n".join(lines), quote=False) + "</pre>")
+
+
+def rich_bar(used: float, total: float, width: int = 10) -> str:
+    """▰▰▰▱▱▱▱▱▱▱ 30%  — how much of an allowance is used."""
+    share = 0.0 if total <= 0 else min(1.0, max(0.0, used / total))
+    filled = int(round(share * width))
+    return "▰" * filled + "▱" * (width - filled) + f" {share * 100:.0f}%"
+
+
+_RICH_END_MARKS = (".", "!", "?", ":", "…", ",", ";", "،", "؟")
+_RICH_NOT_SYMBOL = set("•-–—*·/<([{\"'#@_")
+
+
+def _is_heading(line: str, next_line: str | None) -> bool:
+    text = line.strip()
+
+    if not text or "\x00" in text or len(text) > 60:
+        return False
+
+    letters = [char for char in text if char.isalpha()]
+
+    # "🎬 VIDEOS", "📊 LIMITS & PLANS"
+    if len(letters) >= 3 and not any(char.islower() for char in letters) and any(char.isupper() for char in letters):
+        return not text.endswith(_RICH_END_MARKS)
+
+    # "📖 How to use", "📦 Plans": a short line that starts with an emoji, has no numbers and
+    # is followed by more text.
+    first = text[0]
+    return (
+        next_line is not None
+        and len(text) <= 34
+        and not first.isalnum()
+        and not first.isspace()
+        and first not in _RICH_NOT_SYMBOL
+        and not text.endswith(_RICH_END_MARKS)
+        and ":" not in text
+        and not any(char.isdigit() for char in text)
+    )
+
+
+def auto_rich(text) -> RichText:
+    """Escape a plain text and make its headings bold."""
+    if isinstance(text, RichText):
+        return text
+
+    lines = str(text).split("\n")
+    out = []
+
+    for index, line in enumerate(lines):
+        safe = html_escape(line, quote=False)
+        next_line = lines[index + 1] if index + 1 < len(lines) else None
+        out.append(f"<b>{safe}</b>" if _is_heading(line, next_line) else safe)
+
+    return RichText("\n".join(out))
+
+
+def rich_fill(template: str, **values) -> RichText:
+    """template.format(**values), where RichText values (tables...) are placed in as they are."""
+    marks = {key: f"\x00{key}\x00" for key, value in values.items() if isinstance(value, RichText)}
+    plain = {key: marks.get(key, value) for key, value in values.items()}
+    text = auto_rich(template.format(**plain))
+
+    for key, mark in marks.items():
+        text = RichText(text.replace(mark, str(values[key])))
+
+    return text
+
+
+def rich_to_plain(text) -> str:
+    if isinstance(text, RichText):
+        import html as _html
+
+        return _html.unescape(re.sub(r"<[^>]+>", "", str(text)))
+
+    return str(text)
+
+
+_RICH_METHODS = (
+    ("send_message", "text"),
+    ("edit_message_text", "text"),
+    ("send_photo", "caption"),
+    ("send_video", "caption"),
+    ("send_audio", "caption"),
+    ("send_voice", "caption"),
+    ("send_document", "caption"),
+    ("send_animation", "caption"),
+    ("edit_message_caption", "caption"),
+)
+
+
+def _make_rich_method(original, field: str):
+    names = [name for name in inspect.signature(original).parameters][1:]
+
+    async def wrapper(self, *args, **kwargs):
+        for name, value in zip(names, args):
+            kwargs.setdefault(name, value)
+
+        text = kwargs.get(field)
+
+        if RICH_TEXT_ENABLED and isinstance(text, str) and text and kwargs.get("parse_mode") in (None, ""):
+            rich_kwargs = dict(kwargs, **{field: auto_rich(text), "parse_mode": "HTML"})
+
+            try:
+                return await original(self, **rich_kwargs)
+            except BadRequest as error:
+                if "parse entities" not in str(error).lower():
+                    raise
+
+                logger.warning("Rich text refused (%s) — sending it as plain text.", error)
+                kwargs[field] = rich_to_plain(text)
+                kwargs.pop("parse_mode", None)
+
+        return await original(self, **kwargs)
+
+    return wrapper
+
+
+def install_rich_text() -> None:
+    if getattr(ExtBot, "_rich_text_installed", False):
+        return
+
+    for name, field in _RICH_METHODS:
+        setattr(ExtBot, name, _make_rich_method(getattr(ExtBot, name), field))
+
+    ExtBot._rich_text_installed = True
+
 
 # ============================================================
 # TEXTS — every message and button the bot shows, in one place.
@@ -584,9 +754,9 @@ BTN_YES_RESET = "✅ Yes, reset"
 
 # ---- estimate keyboard ----
 MSG_ESTIMATE_KEYBOARD = "✅ {text}"
-BTN_JUST_EDIT_AUDIO_KEEP_VIDEO = "🎧 Just edit audio (keep video as is)"
-BTN_REPLACE_AUDIO_SEND_A_RECORDING = "🔁 Replace audio (send a recording)"
-BTN_SET_VIDEO_COVER_SEND_AN = "🖼 Set video cover (send an image)"
+BTN_JUST_EDIT_AUDIO_KEEP_VIDEO = "🎧 Edit audio only"
+BTN_REPLACE_AUDIO_SEND_A_RECORDING = "🔁 Replace audio"
+BTN_SET_VIDEO_COVER_SEND_AN = "🖼 Set cover"
 BTN_EXTRACT_TO_PDF = "📄 Extract to PDF"
 BTN_EXTRACT_AUDIO = "🎵 Extract audio"
 BTN_SPLIT_VIDEO = "✂️ Split video"
@@ -1883,12 +2053,12 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 # ------------------------------------------------------------
 # Daily data limit: each person can send DAILY_LIMIT_MB of files per day
-# (the total size of everything they send — a single 500 MB video uses it all).
+# (the total size of everything they send — a single 500 MB video would use all of the free allowance).
 # It resets at 12:00 AM in QUOTA_TIMEZONE (Egypt time by default). Usage is
 # saved inside Database.zip (quota.json), so restarting the bot can't be used
 # to get a fresh allowance.
 # ------------------------------------------------------------
-DAILY_LIMIT_MB = float(os.getenv("DAILY_LIMIT_MB", "300"))      # 0 = no limit for anyone
+DAILY_LIMIT_MB = float(os.getenv("DAILY_LIMIT_MB", "500"))      # 0 = no limit for anyone
 DAILY_LIMIT_BYTES = int(DAILY_LIMIT_MB * 1024 * 1024)
 
 # Telegram user IDs with NO daily limit (and no need to join the channel). Add more IDs here.
@@ -1984,7 +2154,7 @@ def time_until_reset_text() -> str:
     return f"{hours}h {minutes}m" if hours else f"{minutes}m"
 
 
-def quota_status_text(user_id: int | None) -> str:
+def quota_status_text(user_id: int | None, extra_rows: tuple = ()) -> str:
     if user_id is not None and is_unlimited(user_id):
         return MSG_YOU_HAVE_NO_DAILY_LIMIT
 
@@ -1996,8 +2166,17 @@ def quota_status_text(user_id: int | None) -> str:
 
     used = quota_used_bytes(user_id)
     left = max(0, limit - used)
-    return (
-        MSG_TODAY_YOU_VE_SENT_OF.format(plan=plan, size_used=format_size(used), size_limit=format_size(limit), size_left=format_size(left), reset_in=time_until_reset_text())
+    rows = [
+        ("Sent today", format_size(used)),
+        ("Daily limit", format_size(limit)),
+        ("Left", format_size(left)),
+        ("Resets in", time_until_reset_text()),
+        *extra_rows,
+    ]
+    return rich_join(
+        rich_escape(plan + "\n"),
+        rich_table(rows),
+        rich_escape("\n" + rich_bar(used, limit) + " used · resets at 12:00 AM"),
     )
 
 
@@ -2082,7 +2261,7 @@ SUBSCRIBE_CONTACT = os.getenv("SUBSCRIBE_CONTACT", "")   # e.g. "@yourusername" 
 # (they turn into a "coming soon" notice), set SUBSCRIPTIONS_ENABLED=0 in Railway.
 SUBSCRIPTIONS_ENABLED = os.getenv("SUBSCRIPTIONS_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off", "")
 
-FREE_MAX_FILE_MB = float(os.getenv("FREE_MAX_FILE_MB", "200"))
+FREE_MAX_FILE_MB = float(os.getenv("FREE_MAX_FILE_MB", "400"))
 
 # How people pay: the text you want shown to them (account numbers, prices...).
 # Set PAYMENT_INSTRUCTIONS in Railway; use \n for a new line.
@@ -2099,8 +2278,8 @@ PAYMENT_INSTRUCTIONS_AR = os.getenv(
 
 TIERS: dict[str, dict] = {
     "free": {"label": MSG_FREE, "emoji": "🆓", "daily_mb": DAILY_LIMIT_MB, "max_file_mb": FREE_MAX_FILE_MB, "priority": 0},
-    "plus": {"label": MSG_PLUS, "emoji": "⭐", "daily_mb": 1536, "max_file_mb": 500, "priority": 1},
-    "pro":  {"label": MSG_PRO,  "emoji": "💎", "daily_mb": 3072, "max_file_mb": 800, "priority": 2},
+    "plus": {"label": MSG_PLUS, "emoji": "⭐", "daily_mb": 3072, "max_file_mb": 600, "priority": 1},
+    "pro":  {"label": MSG_PRO,  "emoji": "💎", "daily_mb": 6144, "max_file_mb": 800, "priority": 2},
 }
 
 subscriptions: dict[str, dict] = {}   # user id (text) -> {"tier": "plus", "until": unix time}
@@ -2306,33 +2485,50 @@ def upgrade_hint(user_id: int | None) -> str:
     if tier == "pro":
         return ""
 
-    return MSG_WANT_MORE_SEE_PLANS_THEN.format(dm_text=dm_text())
+    hint = MSG_WANT_MORE_SEE_PLANS_THEN.format(dm_text=dm_text())
+
+    # Also suggest the "Invite to win" gift (English + Arabic), unless they already earned the maximum.
+    if user_id is None or not invite_limit_reached(user_id):
+        hint += "\n\n" + MSG_INVITE_HINT_EN.format(
+            inviter_days=_days_text(INVITER_DAYS), inviter_tier=tier_label(INVITER_TIER)
+        )
+        hint += "\n\n" + MSG_INVITE_HINT_AR.format(
+            inviter_days=_ar_days(INVITER_DAYS), inviter_tier=tier_label(INVITER_TIER)
+        )
+
+    return hint
 
 
-def plans_text(user_id: int | None) -> str:
-    lines = [MSG_PLANS, ""]
+def plans_overview(user_id: int | None) -> RichText:
+    """Title, the Free / Plus / Pro table, prices and the person's own plan."""
+    rows = []
 
     for tier in ("free", "plus", "pro"):
         info = TIERS[tier]
-        perk = {
-            "free": "normal queue",
-            "plus": "served before Free users",
-            "pro": "served first",
-        }[tier]
-        line = MSG_DAY_FILES_UP_TO.format(emoji=info['emoji'], label=info['label'], size_daily_mb=format_size(int(info['daily_mb'] * 1024 * 1024)), size_max_file_mb=format_size(int(info['max_file_mb'] * 1024 * 1024)), perk=perk)
+        daily = format_size(int(info["daily_mb"] * 1024 * 1024)) if info["daily_mb"] > 0 else "no limit"
+        rows.append((info["label"], daily, format_size(int(info["max_file_mb"] * 1024 * 1024))))
 
-        if tier != "free" and prices.get(tier):
-            line += f" · {price_text(tier)}"
+    parts = [
+        rich_bold(MSG_PLANS),
+        rich_escape("\n\n"),
+        rich_table(rows, headers=("Plan", "Per day", "Max file")),
+        rich_escape("\n⚡ Queue: Pro is served first, then Plus, then Free."),
+    ]
 
-        lines.append(line)
+    priced = [f"{TIERS[tier]['emoji']} {TIERS[tier]['label']} {price_text(tier)}" for tier in ("plus", "pro") if prices.get(tier)]
 
-    lines += ["", MSG_YOUR_PLAN.format(plan=plan_status_text(user_id))]
+    if priced:
+        parts.append(rich_escape("\n💰 " + " · ".join(priced)))
 
-    lines.append("")
-    lines.append(MSG_TO_SUBSCRIBE_SEND_SUBSCRIBE_PAY)
-    lines.append(dm_text())
+    parts.append(rich_escape("\n\n" + MSG_YOUR_PLAN.format(plan=plan_status_text(user_id))))
+    return rich_join(*parts)
 
-    return "\n".join(lines)
+
+def plans_text(user_id: int | None) -> str:
+    return rich_join(
+        plans_overview(user_id),
+        rich_escape("\n\n" + MSG_TO_SUBSCRIBE_SEND_SUBSCRIBE_PAY + "\n" + dm_text()),
+    )
 
 
 def subscribers_summary() -> str:
@@ -2627,6 +2823,14 @@ MSG_INVITE_JOINED = (
     "👥 Friends joined: {friends}/{max_friends}"
 )
 MSG_INVITE_DONE_INVITEE = "🎁 You joined through {name}'s invite — you got {invitee_days} of {invitee_tier}!"
+MSG_INVITE_HINT_EN = (
+    "🎁 Or invite your friends and win a free gift: you get {inviter_days} of {inviter_tier} "
+    "for every friend who joins — send /invite or tap “🎁 Invite to win!” on the homepage."
+)
+MSG_INVITE_HINT_AR = (
+    "🎁 أو ادعُ أصحابك واكسب هدية مجانية: بتاخد {inviter_days} {inviter_tier} "
+    "عن كل صديق ينضم — ابعت /invite أو اضغط «🎁 Invite to win!» في الصفحة الرئيسية."
+)
 BTN_SHARE_INVITE = "📤 Share my link"
 BTN_INVITE_TO_WIN = "🎁 Invite to win!"
 MSG_SHARE_INVITE_TEXT = "Free video & audio compressor on Telegram (مش هكر والله 😁❤️)"
@@ -2751,6 +2955,13 @@ async def capture_referral(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             return
 
         link_code = _parse_link_start(message.text)
+
+        if link_code is None:
+            link_code, is_prize = prize_link_code(message.text)
+
+            if is_prize and link_code is None:
+                await message.reply_text(MSG_PRIZE_INVALID)
+                return
 
         if link_code is not None:
             await capture_custom_link(message, context, user, link_code)
@@ -2941,11 +3152,71 @@ async def credit_custom_link(bot, user, code: str) -> None:
         )
 
     if link_used(code) >= max_people:
-        with contextlib.suppress(Exception):
-            await bot.send_message(
-                chat_id=ADMIN_USER_ID,
-                text=MSG_LINK_FULL_ADMIN.format(name=link.get("name") or code, used=max_people, max_people=max_people),
+        if code.startswith("prize-"):
+            admin_text = MSG_PRIZE_USED_ADMIN.format(
+                name=user_display_name(user), user_id=user.id,
+                days=_days_text(int(link["days"])), tier=tier_label(link["tier"]), code=code,
             )
+        else:
+            admin_text = MSG_LINK_FULL_ADMIN.format(name=link.get("name") or code, used=max_people, max_people=max_people)
+
+        with contextlib.suppress(Exception):
+            await bot.send_message(chat_id=ADMIN_USER_ID, text=admin_text)
+
+
+# ------------------------------------------------------------
+# Prize links from ANOTHER bot (signed, single-use).
+# The other bot builds   https://t.me/<this bot>?start=prz_<pl|pr><days>_<nonce>_<signature>
+# and signs it with the shared secret PRIZE_LINK_SECRET (same value on both bots).
+# This bot checks the signature, so only links made by your other bot are accepted — nobody
+# can invent one. Each link works for ONE person (the first to claim it) and then it's used up.
+# The first time a link is seen it is registered as a normal custom link (max 1 person), so
+# the channel gate, backups, /stoplink, "already claimed" checks etc. all work unchanged.
+# ------------------------------------------------------------
+PRIZE_LINK_SECRET = os.getenv("PRIZE_LINK_SECRET", "")
+PRIZE_TIERS = {"pl": "plus", "pr": "pro"}
+_PRIZE_PAYLOAD = re.compile(r"^prz_(pl|pr)(\d{1,4})_([0-9a-zA-Z]{6,24})_([0-9a-zA-Z_-]{16,43})$")
+
+MSG_PRIZE_INVALID = "⚠️ This prize link isn't valid. Please ask for a new one."
+MSG_PRIZE_USED_ADMIN = "🎁 Prize link used: {name} (id {user_id}) claimed {days} of {tier}.\nCode: {code}"
+
+
+def prize_signature(tier_key: str, days: int, nonce: str) -> str:
+    digest = hmac.new(
+        PRIZE_LINK_SECRET.encode("utf-8"), f"{tier_key}{days}_{nonce}".encode("utf-8"), hashlib.sha256
+    ).digest()[:12]
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def _start_payload(text: str | None) -> str | None:
+    parts = (text or "").split()
+    return parts[1] if len(parts) >= 2 and parts[0].lower().startswith("/start") else None
+
+
+def prize_link_code(text: str | None) -> tuple[str | None, bool]:
+    """(code, is_prize_link). code is None when it's a prize link but not valid."""
+    payload = _start_payload(text)
+
+    if payload is None or not payload.startswith("prz_"):
+        return None, False
+
+    match = _PRIZE_PAYLOAD.match(payload)
+
+    if not PRIZE_LINK_SECRET or match is None:
+        return None, True
+
+    tier_key, days_text, nonce, signature = match.groups()
+    days = int(days_text)
+
+    if not 1 <= days <= LINK_MAX_DAYS or not hmac.compare_digest(signature, prize_signature(tier_key, days, nonce)):
+        return None, True
+
+    code = f"prize-{nonce}"
+    referrals["links"].setdefault(code, {
+        "tier": PRIZE_TIERS[tier_key], "days": days, "max": 1, "name": "Prize link",
+        "created": time.time(), "active": True, "silent": True,
+    })
+    return code, True
 
 
 async def newlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2992,11 +3263,13 @@ async def links_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if message is None or not is_admin(admin_id):
         return
 
-    if not referrals["links"]:
+    visible = {code: link for code, link in referrals["links"].items() if not link.get("silent")}
+
+    if not visible:
         await message.reply_text(MSG_LINKS_NONE)
         return
 
-    newest_first = sorted(referrals["links"].items(), key=lambda item: item[1].get("created", 0), reverse=True)
+    newest_first = sorted(visible.items(), key=lambda item: item[1].get("created", 0), reverse=True)
     blocks = []
 
     for code, link in newest_first[:20]:
@@ -3089,22 +3362,16 @@ def subscribe_callback(real_callback: str) -> str:
     return real_callback if SUBSCRIPTIONS_ENABLED else "subsoon:_:0"
 
 
-def home_plans_text() -> str:
-    """One short line per plan (Free / Plus / Pro) for the homepage."""
-    lines = []
+def home_plans_text() -> RichText:
+    """The Free / Plus / Pro table for the homepage."""
+    rows = []
 
     for tier in ("free", "plus", "pro"):
         info = TIERS[tier]
-        lines.append(
-            MSG_HOME_PLAN_LINE.format(
-                emoji=info["emoji"],
-                label=info["label"],
-                size_daily_mb=format_size(int(info["daily_mb"] * 1024 * 1024)),
-                size_max_file_mb=format_size(int(info["max_file_mb"] * 1024 * 1024)),
-            )
-        )
+        daily = format_size(int(info["daily_mb"] * 1024 * 1024)) if info["daily_mb"] > 0 else "no limit"
+        rows.append((f"{info['emoji']} {info['label']}", daily, format_size(int(info["max_file_mb"] * 1024 * 1024))))
 
-    return "\n".join(lines)
+    return rich_table(rows, headers=("Plan", "Per day", "Max file"))
 
 
 def home_your_plan_text(user_id: int | None) -> str:
@@ -3128,7 +3395,8 @@ def home_text(user) -> str:
     name = user_display_name(user) if user is not None else "there"
     user_id = user.id if user is not None else None
 
-    return MSG_HI_SEND_ME_A_VIDEO.format(
+    return rich_fill(
+        MSG_HI_SEND_ME_A_VIDEO,
         name=name,
         SAMPLE_SECONDS=SAMPLE_SECONDS,
         plans=home_plans_text(),
@@ -3349,40 +3617,43 @@ async def send_how_to_use(query, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def usage_page_text(user_id: int | None) -> str:
-    text = MSG_YOUR_USAGE.format(usage=quota_status_text(user_id))
+    show_biggest = user_id is not None and not is_unlimited(user_id)
+    extra = (("Biggest file", format_size(max_file_bytes(user_id))),) if show_biggest else ()
+    usage = quota_status_text(user_id, extra)
+    text = rich_join(rich_bold(MSG_YOUR_USAGE.split("\n")[0]), rich_escape("\n\n"), usage)
 
-    if user_id is not None and not is_unlimited(user_id):
-        text += MSG_BIGGEST_FILE_YOU_CAN_SEND.format(size_max_file_bytes=format_size(max_file_bytes(user_id)))
+    if show_biggest and not isinstance(usage, RichText):
+        text = rich_join(text, rich_escape(MSG_BIGGEST_FILE_YOU_CAN_SEND.format(size_max_file_bytes=format_size(max_file_bytes(user_id)))))
 
     return text
 
 
 def usage_keyboard(user_id: int | None, with_back: bool = True) -> InlineKeyboardMarkup | None:
-    rows = []
+    row = []
 
     if user_id is not None and not is_unlimited(user_id) and get_tier(user_id) != "pro":
-        rows.append([ui_button(BTN_GET_MORE_SUBSCRIBE, "success", callback_data=subscribe_callback("home:subscribe:0"))])
+        row.append(ui_button(BTN_GET_MORE_SUBSCRIBE, "success", callback_data=subscribe_callback("home:subscribe:0")))
 
     if with_back:
-        rows.append([ui_button(BTN_BACK, callback_data="home:back:0")])
+        row.append(ui_button(BTN_BACK, callback_data="home:back:0"))
 
-    return InlineKeyboardMarkup(rows) if rows else None
+    return InlineKeyboardMarkup([row]) if row else None
 
 
 def plans_keyboard(user_id: int | None, with_back: bool = True) -> InlineKeyboardMarkup | None:
-    rows = []
+    row = []
 
     if user_id is not None and not is_unlimited(user_id) and get_tier(user_id) != "pro":
-        rows.append([ui_button(BTN_SUBSCRIBE, "success", callback_data=subscribe_callback("home:subscribe:0"))])
+        row.append(ui_button(BTN_SUBSCRIBE, "success", callback_data=subscribe_callback("home:subscribe:0")))
 
     if with_back:
-        rows.append([ui_button(BTN_BACK, callback_data="home:back:0")])
+        row.append(ui_button(BTN_BACK, callback_data="home:back:0"))
 
-    return InlineKeyboardMarkup(rows) if rows else None
+    return InlineKeyboardMarkup([row]) if row else None
 
 
 def subscribe_page_text(user_id: int | None) -> str:
-    return plans_text(user_id).split("\n\nTo subscribe")[0] + MSG_WHICH_PLAN_DO_YOU_WANT
+    return rich_join(plans_overview(user_id), rich_escape(MSG_WHICH_PLAN_DO_YOU_WANT))
 
 
 def about_text() -> str:
@@ -3660,13 +3931,19 @@ async def subs_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     rows.sort()
-    lines = [MSG_ACTIVE_SUBSCRIBERS.format(subscribers=subscribers_summary()), ""]
+    table_rows = []
 
     for until, user_id, tier in rows[:40]:
         days_left = max(0, int((until - time.time()) // 86400))
-        lines.append(MSG_UNTIL_D_LEFT.format(plan_tier=tier_label(tier), name=display_name_for(user_id), user_id=user_id, date_until=format_until(until), days_left=days_left))
+        name = str(display_name_for(user_id))
+        table_rows.append((tier_label(tier), user_id, name if len(name) <= 12 else name[:11] + "…", f"{days_left}d"))
 
-    await message.reply_text("\n".join(lines)[:4000])
+    await message.reply_text(
+        rich_join(
+            MSG_ACTIVE_SUBSCRIBERS.format(subscribers=subscribers_summary()) + "\n\n",
+            rich_table(table_rows, headers=("Plan", "ID", "Name", "Left")),
+        )
+    )
 
 
 MSG_PRICE_USAGE = (
@@ -5236,46 +5513,18 @@ def estimate_keyboard(
             )
         ])
 
-    rows.append([
-        InlineKeyboardButton(
-            BTN_JUST_EDIT_AUDIO_KEEP_VIDEO,
-            callback_data=f"audioedit:_:{message_id}",
-        )
-    ])
-
-    rows.append([
-        InlineKeyboardButton(
-            BTN_REPLACE_AUDIO_SEND_A_RECORDING,
-            callback_data=f"audioreplace:_:{message_id}",
-        )
-    ])
-
-    rows.append([
-        InlineKeyboardButton(
-            BTN_SET_VIDEO_COVER_SEND_AN,
-            callback_data=f"videocover:_:{message_id}",
-        )
-    ])
-
-    rows.append([
-        InlineKeyboardButton(BTN_EXTRACT_TO_PDF, callback_data=f"pdfmenu:_:{message_id}")
-    ])
-
-    rows.append([
-        InlineKeyboardButton(BTN_SPLIT_VIDEO, callback_data=f"splitask:_:{message_id}")
-    ])
-
-    rows.append([
-        InlineKeyboardButton(BTN_EXTRACT_AUDIO, callback_data=f"audioextract:_:{message_id}")
-    ])
-
-    rows.append([
-        InlineKeyboardButton(BTN_MERGE_VIDEO_WITH_OTHERS, callback_data=f"merge:video:{message_id}")
-    ])
-
-    rows.append([
-        InlineKeyboardButton(BTN_CANCEL, callback_data=f"cancel:_:{message_id}")
-    ])
+    # The extra tools sit in pairs (short labels) so the menu is compact.
+    tools = [
+        InlineKeyboardButton(BTN_JUST_EDIT_AUDIO_KEEP_VIDEO, callback_data=f"audioedit:_:{message_id}"),
+        InlineKeyboardButton(BTN_REPLACE_AUDIO_SEND_A_RECORDING, callback_data=f"audioreplace:_:{message_id}"),
+        InlineKeyboardButton(BTN_SET_VIDEO_COVER_SEND_AN, callback_data=f"videocover:_:{message_id}"),
+        InlineKeyboardButton(BTN_EXTRACT_TO_PDF, callback_data=f"pdfmenu:_:{message_id}"),
+        InlineKeyboardButton(BTN_SPLIT_VIDEO, callback_data=f"splitask:_:{message_id}"),
+        InlineKeyboardButton(BTN_EXTRACT_AUDIO, callback_data=f"audioextract:_:{message_id}"),
+        InlineKeyboardButton(BTN_MERGE_VIDEO_WITH_OTHERS, callback_data=f"merge:video:{message_id}"),
+    ]
+    rows.extend(tools[index:index + 2] for index in range(0, len(tools), 2))
+    rows.append([InlineKeyboardButton(BTN_CANCEL, callback_data=f"cancel:_:{message_id}")])
 
     return InlineKeyboardMarkup(rows)
 
@@ -5315,36 +5564,23 @@ def audio_keyboard(
         ])
 
     if level == AUDIO_ONLY_LEVEL and not from_video:
-        rows.append([
-            InlineKeyboardButton(BTN_MERGE_AUDIO_WITH_OTHERS, callback_data=f"merge:audio:{message_id}")
-        ])
+        rows.append([InlineKeyboardButton(BTN_MERGE_AUDIO_WITH_OTHERS, callback_data=f"merge:audio:{message_id}")])
 
     if level == AUDIO_ONLY_LEVEL:
         # Extracting from a video: "send as is" only when the audio can be copied out untouched.
         if copy_ok or not from_video:
-            rows.append([
-                InlineKeyboardButton(
-                    BTN_SEND_AS_IS,
-                    callback_data=f"audiosend:_:{message_id}",
-                )
-            ])
-        rows.append([
-            InlineKeyboardButton(
-                BTN_RENAME_ALBUM_NAME_COVER,
-                callback_data=f"ameta:open:{message_id}",
-            )
-        ])
+            rows.append([InlineKeyboardButton(BTN_SEND_AS_IS, callback_data=f"audiosend:_:{message_id}")])
 
-    # After picking a compression level (or extracting audio from a video),
-    # let the user go back to the video menu.
+        rows.append([InlineKeyboardButton(BTN_RENAME_ALBUM_NAME_COVER, callback_data=f"ameta:open:{message_id}")])
+
+    # Back (to the video menu) and Cancel share the last row.
+    navigation = []
+
     if level in LEVELS or from_video:
-        rows.append([
-            InlineKeyboardButton(BTN_GO_BACK, callback_data=f"levelback:_:{message_id}")
-        ])
+        navigation.append(InlineKeyboardButton(BTN_GO_BACK, callback_data=f"levelback:_:{message_id}"))
 
-    rows.append([
-        InlineKeyboardButton(BTN_CANCEL, callback_data=f"cancel:_:{message_id}")
-    ])
+    navigation.append(InlineKeyboardButton(BTN_CANCEL, callback_data=f"cancel:_:{message_id}"))
+    rows.append(navigation)
 
     return InlineKeyboardMarkup(rows)
 
@@ -5365,7 +5601,7 @@ def volume_keyboard(
         for boost in VOLUME_BOOST_OPTIONS
     ]
 
-    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+    rows = [buttons[:1], buttons[1:]]   # "No boost" on its own, then the boost levels side by side
     rows.append([InlineKeyboardButton(BTN_CANCEL, callback_data=f"cancel:_:{message_id}")])
 
     return InlineKeyboardMarkup(rows)
@@ -5401,11 +5637,13 @@ def enhancement_keyboard(
             BTN_PREVIEW_NOISE_VOICE_BOTH,
             callback_data=f"enhpreview:{level}|{audio_level}|{current_flags}:{message_id}",
         )],
-        [InlineKeyboardButton(
-            BTN_CONTINUE,
-            callback_data=f"enhcontinue:{level}|{audio_level}|{current_flags}:{message_id}",
-        )],
-        [InlineKeyboardButton(BTN_CANCEL, callback_data=f"cancel:_:{message_id}")],
+        [
+            InlineKeyboardButton(
+                BTN_CONTINUE,
+                callback_data=f"enhcontinue:{level}|{audio_level}|{current_flags}:{message_id}",
+            ),
+            InlineKeyboardButton(BTN_CANCEL, callback_data=f"cancel:_:{message_id}"),
+        ],
     ])
 
 
@@ -5480,13 +5718,19 @@ def audio_meta_text(pending: dict) -> str:
 
 def audio_meta_keyboard(message_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(BTN_RENAME_FILE, callback_data=f"ameta:name:{message_id}")],
-        [InlineKeyboardButton(BTN_ARTIST_NAME, callback_data=f"ameta:artist:{message_id}")],
-        [InlineKeyboardButton(BTN_ALBUM_NAME, callback_data=f"ameta:album:{message_id}")],
-        [InlineKeyboardButton(BTN_ALBUM_COVER, callback_data=f"ameta:cover:{message_id}")],
-        [InlineKeyboardButton(BTN_CLEAR_ALL, callback_data=f"ameta:clear:{message_id}")],
+        [
+            InlineKeyboardButton(BTN_RENAME_FILE, callback_data=f"ameta:name:{message_id}"),
+            InlineKeyboardButton(BTN_ARTIST_NAME, callback_data=f"ameta:artist:{message_id}"),
+        ],
+        [
+            InlineKeyboardButton(BTN_ALBUM_NAME, callback_data=f"ameta:album:{message_id}"),
+            InlineKeyboardButton(BTN_ALBUM_COVER, callback_data=f"ameta:cover:{message_id}"),
+        ],
         [InlineKeyboardButton(BTN_SEND_AS_IS, callback_data=f"audiosend:_:{message_id}")],
-        [InlineKeyboardButton(BTN_DONE, callback_data=f"ameta:done:{message_id}")],
+        [
+            InlineKeyboardButton(BTN_CLEAR_ALL, callback_data=f"ameta:clear:{message_id}"),
+            InlineKeyboardButton(BTN_DONE, callback_data=f"ameta:done:{message_id}"),
+        ],
     ])
 
 
@@ -8628,7 +8872,7 @@ MERGE_COPY_VIDEO_CODECS = {"h264", "hevc"}
 TELEGRAM_UPLOAD_LIMIT_BYTES = int(1.95 * 1024 * 1024 * 1024)
 
 BTN_MERGE_VIDEOS = "🎞 Merge videos"
-BTN_MERGE_VIDEO_WITH_OTHERS = "🔗 Merge with other videos"
+BTN_MERGE_VIDEO_WITH_OTHERS = "🔗 Merge videos"
 MSG_MERGE_VIDEO_ADDED = "🔗 Added to your video merge list — send the other videos now."
 MSG_MERGE_VIDEO_EXPIRED = "⚠️ That video isn't available anymore — please send it again."
 BTN_MERGE_NOW = "✅ Merge {count} videos"
@@ -13582,26 +13826,112 @@ async def pptx_concat(files: list[Path], output: Path, extra: list[str] | None =
         raise RuntimeError(pptx_error_line(stderr))
 
 
+def pptx_make_lite_copy(source: Path, target: Path) -> bool:
+    """
+    A copy of the .pptx WITHOUT its recordings / video clips / slide animations, used only to draw
+    the slides. LibreOffice sometimes crashes (or runs out of memory) on decks that carry lots of
+    embedded audio; the pictures and text of the slides don't need that sound. The original file is
+    untouched (the audio is taken from it separately). Returns False if the copy couldn't be made.
+    """
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        with zipfile.ZipFile(source) as archive:
+            dropped = {
+                info.filename for info in archive.infolist()
+                if not info.is_dir()
+                and (info.filename.startswith("ppt/media/") or info.filename.startswith("ppt/embeddings/"))
+                and Path(info.filename).suffix.lower() not in PPTX_NOT_AUDIO_EXTENSIONS
+            }
+            dropped_names = {posixpath.basename(name) for name in dropped}
+            link_pattern = re.compile(r"<Relationship\b[^>]*?/>", re.DOTALL)
+            slide_cleanups = [
+                re.compile(r"<a:(?:audioFile|videoFile|wavAudioFile|quickTimeFile)\b[^>]*?/>", re.DOTALL),
+                re.compile(r"<p14:media\b[^>]*?/>", re.DOTALL),
+                re.compile(r"<p:sndAc>.*?</p:sndAc>", re.DOTALL),
+                re.compile(r"<p:timing\b.*?</p:timing>", re.DOTALL),
+            ]
+
+            with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as lite:
+                for info in archive.infolist():
+                    if info.filename in dropped:
+                        continue
+
+                    data = archive.read(info.filename)
+
+                    if info.filename.endswith(".rels") and info.filename.startswith("ppt/"):
+                        text = data.decode("utf-8", errors="replace")
+                        def keep_link(match):
+                            target_match = re.search(r'Target="([^"]*)"', match.group(0))
+                            if target_match and posixpath.basename(target_match.group(1)) in dropped_names:
+                                return ""
+                            return match.group(0)
+
+                        text = link_pattern.sub(keep_link, text)
+                        data = text.encode("utf-8")
+                    elif re.fullmatch(r"ppt/(slides|slideLayouts|slideMasters|notesSlides)/[^/]+\.xml", info.filename):
+                        text = data.decode("utf-8", errors="replace")
+
+                        for pattern in slide_cleanups:
+                            text = pattern.sub("", text)
+
+                        data = text.encode("utf-8")
+
+                    lite.writestr(info, data)
+
+        return True
+    except Exception:
+        logger.exception("Couldn't make a lite copy of the pptx:")
+        target.unlink(missing_ok=True)
+        return False
+
+
 async def pptx_convert_to_pdf(source: Path, out_dir: Path) -> Path:
-    """LibreOffice: slides.pptx -> slides.pdf (hidden slides included where this LibreOffice supports it)."""
+    """
+    LibreOffice: slides.pptx -> slides.pdf (hidden slides included where this LibreOffice supports it).
+    If LibreOffice crashes on the file, it is tried again with a fresh settings folder and then with
+    a lighter copy of the deck that has no embedded recordings.
+    """
     tool = find_office_tool()
     if tool is None:
         raise RuntimeError(MSG_PPTX_NEED_OFFICE)
 
-    profile = (out_dir / "lo_profile").resolve().as_uri()
     produced = out_dir / (source.stem + ".pdf")
+    lite_path = out_dir / "lite" / source.name
+    hidden_target = 'pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"}}'
+    attempts = [(False, hidden_target), (False, "pdf"), (True, hidden_target), (True, "pdf")]
     last_error = ""
 
-    for target in ('pdf:impress_pdf_Export:{"ExportHiddenSlides":{"type":"boolean","value":"true"}}', "pdf"):
-        code, stderr = await run_tool(
-            [tool, f"-env:UserInstallation={profile}", "--headless", "--norestore", "--nolockcheck",
-             "--convert-to", target, "--outdir", str(out_dir), str(source)],
-            PPTX_STEP_TIMEOUT,
-        )
-        if produced.exists() and produced.stat().st_size > 0:
-            return produced
-        last_error = stderr
+    for number, (use_lite, target) in enumerate(attempts):
+        input_path = source
 
+        if use_lite:
+            if not lite_path.exists() and not await asyncio.to_thread(pptx_make_lite_copy, source, lite_path):
+                break
+            input_path = lite_path
+
+        # A fresh settings folder every time: a crashed LibreOffice can leave a broken one behind.
+        profile_dir = out_dir / f"lo_profile_{number}"
+
+        try:
+            code, stderr = await run_tool(
+                [tool, f"-env:UserInstallation={profile_dir.resolve().as_uri()}", "--headless", "--norestore",
+                 "--nolockcheck", "--nologo", "--convert-to", target, "--outdir", str(out_dir), str(input_path)],
+                PPTX_STEP_TIMEOUT,
+            )
+        except RuntimeError as error:
+            code, stderr = -1, str(error)
+        finally:
+            shutil.rmtree(profile_dir, ignore_errors=True)
+
+        if produced.exists() and produced.stat().st_size > 0:
+            shutil.rmtree(lite_path.parent, ignore_errors=True)
+            return produced
+
+        last_error = stderr
+        logger.warning("LibreOffice attempt %d (lite=%s) failed: %s", number + 1, use_lite, stderr.strip()[-300:])
+
+    shutil.rmtree(lite_path.parent, ignore_errors=True)
     raise RuntimeError("LibreOffice couldn't convert it" + (f" ({pptx_error_line(last_error)})" if last_error.strip() else ""))
 
 
@@ -15633,6 +15963,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 def main() -> None:
     logger.info("Starting Telegram Video Compressor...")
+    install_rich_text()
     load_approved_users()
     logger.info("Local Bot API URL: %s", TELEGRAM_API_URL)
 
