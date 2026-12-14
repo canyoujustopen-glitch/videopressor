@@ -4098,6 +4098,34 @@ async def revoke_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await message.reply_text(MSG_PLAN_ENDED_FOR_BACK_TO.format(name=display_name_for(user_id), user_id=user_id))
 
 
+async def richtest_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/richtest — admin only: does this Bot API server really send native rich messages (table + buttons)?"""
+    message = update.effective_message
+    admin_id = update.effective_user.id if update.effective_user else None
+
+    if message is None or not is_admin(admin_id):
+        return
+
+    state = (f"RICH_TEXT={'on' if RICH_TEXT_ENABLED else 'off'} · RICH_NATIVE={'on' if RICH_NATIVE_ENABLED else 'off'} · "
+             f"RICH_SAMPLES={'on' if RICH_SAMPLES_ENABLED else 'off'} · native working: {'yes' if _rich_native['working'] else 'NO (switched off after an error)'}")
+    html = (
+        "<h2>🧪 Rich message test</h2><p>If you see a real table and buttons below, native rich messages work.</p>"
+        "<table bordered striped compact><tr><th>Plan</th><th>Per day</th><th>Max file</th></tr>"
+        "<tr><td>Free</td><td>500.0 MB</td><td>400.0 MB</td></tr><tr><td>Plus</td><td>3.0 GB</td><td>600.0 MB</td></tr>"
+        "<tr><td>Pro</td><td>6.0 GB</td><td>800.0 MB</td></tr></table>"
+        '<tg-button-row align="center"><tg-button type="url" url="https://t.me">Test button</tg-button></tg-button-row>'
+    )
+
+    try:
+        await context.bot.do_api_request("sendRichMessage", api_kwargs={"chat_id": message.chat_id, "rich_message": {"html": html}})
+        _rich_native["working"] = True
+        result = "✅ The server accepted the rich message."
+    except Exception as error:
+        result = f"❌ The server refused it: {type(error).__name__}: {error}"
+
+    await message.reply_text(f"{result}\n{state}")
+
+
 async def subs_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/subs — admin only: who is subscribed."""
     message = update.effective_message
@@ -5662,6 +5690,19 @@ def level_grows_file(estimate: int | None, original_size: int | None) -> bool:
     return bool(estimate and original_size and estimate > original_size)
 
 
+def estimate_tool_buttons(message_id: int) -> list[tuple[str, str]]:
+    """(label, callback data) of the extra tools under the level menu."""
+    return [
+        (BTN_JUST_EDIT_AUDIO_KEEP_VIDEO, f"audioedit:_:{message_id}"),
+        (BTN_REPLACE_AUDIO_SEND_A_RECORDING, f"audioreplace:_:{message_id}"),
+        (BTN_SET_VIDEO_COVER_SEND_AN, f"videocover:_:{message_id}"),
+        (BTN_EXTRACT_TO_PDF, f"pdfmenu:_:{message_id}"),
+        (BTN_SPLIT_VIDEO, f"splitask:_:{message_id}"),
+        (BTN_EXTRACT_AUDIO, f"audioextract:_:{message_id}"),
+        (BTN_MERGE_VIDEO_WITH_OTHERS, f"merge:video:{message_id}"),
+    ]
+
+
 def estimate_keyboard(
     message_id: int,
     estimates: dict[str, int | None],
@@ -5700,15 +5741,7 @@ def estimate_keyboard(
         ])
 
     # The extra tools sit in pairs (short labels) so the menu is compact.
-    tools = [
-        InlineKeyboardButton(BTN_JUST_EDIT_AUDIO_KEEP_VIDEO, callback_data=f"audioedit:_:{message_id}"),
-        InlineKeyboardButton(BTN_REPLACE_AUDIO_SEND_A_RECORDING, callback_data=f"audioreplace:_:{message_id}"),
-        InlineKeyboardButton(BTN_SET_VIDEO_COVER_SEND_AN, callback_data=f"videocover:_:{message_id}"),
-        InlineKeyboardButton(BTN_EXTRACT_TO_PDF, callback_data=f"pdfmenu:_:{message_id}"),
-        InlineKeyboardButton(BTN_SPLIT_VIDEO, callback_data=f"splitask:_:{message_id}"),
-        InlineKeyboardButton(BTN_EXTRACT_AUDIO, callback_data=f"audioextract:_:{message_id}"),
-        InlineKeyboardButton(BTN_MERGE_VIDEO_WITH_OTHERS, callback_data=f"merge:video:{message_id}"),
-    ]
+    tools = [InlineKeyboardButton(text, callback_data=data) for text, data in estimate_tool_buttons(message_id)]
     rows.extend(tools[index:index + 2] for index in range(0, len(tools), 2))
     rows.append([InlineKeyboardButton(BTN_CANCEL, callback_data=f"cancel:_:{message_id}")])
 
@@ -7547,6 +7580,111 @@ def sample_length_text(duration: float | None) -> str:
     return f"{seconds:.0f}s"
 
 
+RICH_SAMPLES_ENABLED = os.getenv("RICH_SAMPLES", "1").strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _rich_button(text: str, data: str, style: str | None = None) -> str:
+    style_attr = f' style="{style}"' if style else ""
+    return (f'<tg-button type="callback_data"{style_attr} data="{html_escape(data, quote=True)}">'
+            f"{html_escape(text, quote=False)}</tg-button>")
+
+
+async def send_rich_level_menu(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    message_id: int,
+    samples: dict[str, Path],
+    estimates: dict[str, int | None],
+    duration: float | None,
+    original_size: int | None,
+    default_level: str | None,
+    smart_rec: dict | None,
+    sample_label: str,
+) -> bool:
+    """
+    ONE message: every level's sample clip one above the other, with that level's button right under
+    its own clip, then the extra tools. Returns False (nothing sent) if Telegram or this Bot API server
+    can't do it, so the caller falls back to the old clips-then-menu way.
+    """
+    if not (RICH_TEXT_ENABLED and RICH_NATIVE_ENABLED and RICH_SAMPLES_ENABLED and _rich_native["working"]) or not samples:
+        return False
+
+    from telegram import Message as TgMessage
+
+    blocks = [
+        "<h2>" + html_escape(MSG_SAMPLE_AT_EACH_COMPRESSION_LEVEL.format(sample_length_duration=sample_length_text(duration)).split(" (")[0], quote=False) + "</h2>",
+        "<p>" + html_escape(MSG_ORIGINAL_SIZE.format(size_original_size=format_size(original_size)), quote=False) + "</p>",
+    ]
+    media = []
+
+    try:
+        for level in LEVEL_ORDER:
+            info = LEVELS[level]
+            estimate = estimates.get(level)
+            sample_path = samples.get(level)
+
+            if sample_path is not None and sample_path.exists():
+                sample_duration = await get_duration(str(sample_path))
+                width, height = await get_video_dimensions(str(sample_path))
+                thumb_path = sample_path.with_suffix(".jpg")
+                has_thumb = await generate_thumbnail(str(sample_path), str(thumb_path), sample_duration)
+                item = {"type": "video", "media": sample_path.resolve().as_uri(), "supports_streaming": True,
+                        "width": width, "height": height}
+
+                if sample_duration:
+                    item["duration"] = round(sample_duration)
+
+                if has_thumb:
+                    item["thumbnail"] = thumb_path.resolve().as_uri()
+
+                media.append({"id": f"sample_{level}", "media": item})
+                caption = MSG_SAMPLE_FULL_VIDEO.format(
+                    label=info["label"], detail=info["detail"],
+                    size_sample_size=format_size(sample_path.stat().st_size), size_estimates_level=format_size(estimate),
+                )
+                blocks.append(
+                    f'<figure><video src="tg://video?id=sample_{level}"></video>'
+                    f"<figcaption>{'<br>'.join(html_escape(line, quote=False) for line in caption.split(chr(10)))}</figcaption></figure>"
+                )
+
+            text = f"{info['label']} — ~{format_size(estimate)}"
+
+            if level_grows_file(estimate, original_size):
+                button = _rich_button(text, f"toobig:{level}:{message_id}", "danger")
+            else:
+                button = _rich_button(MSG_ESTIMATE_KEYBOARD.format(text=text) if level == default_level else text,
+                                      f"compress:{level}:{message_id}")
+
+            blocks.append(f'<tg-button-row align="center">{button}</tg-button-row>')
+
+        if smart_rec is not None:
+            blocks.append(_rich_blocks(smart_analysis_text(smart_rec), headings=False))
+
+        blocks.append("<p>" + html_escape(MSG_ESTIMATES_ARE_BASED_ON_THE.format(sample_label=sample_label), quote=False) + "</p>")
+        tools = estimate_tool_buttons(message_id)
+
+        for index in range(0, len(tools), 2):
+            blocks.append('<tg-button-row align="center">' + "".join(_rich_button(text, data) for text, data in tools[index:index + 2]) + "</tg-button-row>")
+
+        blocks.append('<tg-button-row align="center">' + _rich_button(BTN_CANCEL, f"cancel:_:{message_id}") + "</tg-button-row>")
+
+        result = await context.bot.do_api_request(
+            "sendRichMessage",
+            api_kwargs={"chat_id": chat_id, "rich_message": {"html": "".join(blocks), "media": media}},
+            read_timeout=180, write_timeout=180,
+        )
+        TgMessage.de_json(result, context.bot) if isinstance(result, dict) else None
+        return True
+    except (RetryAfter, Forbidden):
+        raise
+    except Exception as error:
+        logger.warning("One-message sample menu didn't work (%s) — using the normal clips + buttons.", error, exc_info=True)
+        return False
+    finally:
+        for sample_path in samples.values():
+            sample_path.with_suffix(".jpg").unlink(missing_ok=True)
+
+
 async def send_level_samples(
     context: ContextTypes.DEFAULT_TYPE,
     chat_id: int,
@@ -7957,13 +8095,6 @@ async def analyze_and_show_level_menu(
     if pending is not None:
         pending["estimates"] = estimates
 
-    try:
-        await send_level_samples(context, chat_id, samples, estimates, duration)
-    finally:
-        # Anything not sent (e.g. an exception mid-way) shouldn't linger.
-        for leftover in samples.values():
-            leftover.unlink(missing_ok=True)
-
     default_level = get_default_level(chat_id)
 
     # Smart compression: probe the source and recommend settings.
@@ -7976,6 +8107,23 @@ async def analyze_and_show_level_menu(
             pending["smart"] = smart_rec
     except Exception:
         logger.exception("Smart analysis failed — showing the normal menu")
+
+    # Preferably ONE message: every sample one above the other, each with its own button under it.
+    # If that isn't possible, the clips come one by one and the menu follows (the old way).
+    sent_as_one = False
+
+    try:
+        sent_as_one = await send_rich_level_menu(
+            context, chat_id, message_id, samples, estimates, duration, original_size,
+            default_level, smart_rec, sample_label,
+        )
+
+        if not sent_as_one:
+            await send_level_samples(context, chat_id, samples, estimates, duration)
+    finally:
+        # Anything not sent (e.g. an exception mid-way) shouldn't linger.
+        for leftover in samples.values():
+            leftover.unlink(missing_ok=True)
 
     lines = [MSG_ORIGINAL_SIZE.format(size_original_size=format_size(original_size)), ""]
     for level in LEVEL_ORDER:
@@ -7997,24 +8145,25 @@ async def analyze_and_show_level_menu(
         pending["menu_text"] = menu_text
         pending["default_level"] = default_level
 
-    try:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=menu_text,
-            reply_markup=estimate_keyboard(
-                message_id, estimates, default_level, smart_rec, original_size
-            ),
-        )
-    except BadRequest:
-        # Maybe this Bot API server doesn't know button colours: send it plain.
-        logger.warning("Styled level menu failed — sending a plain one", exc_info=True)
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=menu_text,
-            reply_markup=estimate_keyboard(
-                message_id, estimates, default_level, smart_rec, original_size, styled=False
-            ),
-        )
+    if not sent_as_one:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=menu_text,
+                reply_markup=estimate_keyboard(
+                    message_id, estimates, default_level, smart_rec, original_size
+                ),
+            )
+        except BadRequest:
+            # Maybe this Bot API server doesn't know button colours: send it plain.
+            logger.warning("Styled level menu failed — sending a plain one", exc_info=True)
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text=menu_text,
+                reply_markup=estimate_keyboard(
+                    message_id, estimates, default_level, smart_rec, original_size, styled=False
+                ),
+            )
 
     # The old "encoding..." status message has done its job.
     with contextlib.suppress(Exception):
@@ -16371,6 +16520,7 @@ def main() -> None:
     application.add_handler(CommandHandler("event", event_command))
     application.add_handler(CommandHandler("price", price_command))
     application.add_handler(CommandHandler("subs", subs_command))
+    application.add_handler(CommandHandler("richtest", richtest_command))
     application.add_handler(CommandHandler("newlink", newlink_command))
     application.add_handler(CommandHandler("links", links_command))
     application.add_handler(CommandHandler("stoplink", stoplink_command))
