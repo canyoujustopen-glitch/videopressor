@@ -41,7 +41,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatAction
-from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     ExtBot,
@@ -63,25 +63,72 @@ from telegram.ext import (
 RICH_TEXT_ENABLED = os.getenv("RICH_TEXT", "1").strip().lower() not in ("0", "false", "no", "off", "")
 
 
+RICH_NATIVE_ENABLED = os.getenv("RICH_NATIVE", "1").strip().lower() not in ("0", "false", "no", "off", "")
+_rich_native = {"working": True, "reported": False}
+
+
 class RichText(str):
-    """Text that is already Telegram-HTML: it is sent as it is and not escaped again."""
+    """
+    Already-formatted text. As a str it is classic Telegram-HTML (bold, <pre> ...). `.parts` keeps
+    the pieces, so a native Telegram *rich message* (real tables, headings, lists) can be built from
+    the same text:  ("text", raw) auto-formatted · ("plain", raw) as it is · ("bold", raw) a title ·
+    ("html", classic_html, rich_html) a ready-made block such as a table.
+    """
+
+    parts: tuple = ()
+
+    def __new__(cls, value="", parts=None):
+        obj = super().__new__(cls, value)
+        obj.parts = tuple(parts) if parts is not None else (("html", str(value), str(value)),)
+        return obj
+
+
+def _esc(text) -> str:
+    return html_escape(str(text), quote=False)
+
+
+def _make_rich(parts) -> RichText:
+    """Build a RichText from parts (its str value is the classic-HTML version)."""
+    classic = []
+
+    for part in parts:
+        kind = part[0]
+
+        if kind == "text":
+            classic.append(str(auto_rich(part[1])))
+        elif kind == "plain":
+            classic.append(_esc(part[1]))
+        elif kind == "bold":
+            classic.append(f"<b>{_esc(part[1])}</b>")
+        else:
+            classic.append(part[1])
+
+    return RichText("".join(classic), parts)
 
 
 def rich_escape(text) -> RichText:
-    return RichText(html_escape(str(text), quote=False))
+    return _make_rich([("plain", str(text))])
 
 
 def rich_bold(text) -> RichText:
-    return RichText(f"<b>{html_escape(str(text), quote=False)}</b>")
+    return _make_rich([("bold", str(text))])
 
 
-def rich_join(*parts) -> RichText:
-    """Join texts; plain str parts are escaped (and headings made bold), RichText parts are kept."""
-    return RichText("".join(part if isinstance(part, RichText) else auto_rich(part) for part in parts))
+def rich_join(*items) -> RichText:
+    """Join texts; plain str items are escaped (and headings made bold), RichText items are kept."""
+    parts = []
+
+    for item in items:
+        parts.extend(item.parts if isinstance(item, RichText) else (("text", str(item)),))
+
+    return _make_rich(parts)
 
 
 def rich_table(rows, headers=None) -> RichText:
-    """A monospace table. Cell text is shown exactly as given (sizes, numbers... keep their look)."""
+    """
+    A table: a native table in rich messages, a monospace block otherwise. Cell text is shown exactly
+    as given (sizes, numbers... keep their look).
+    """
     table = ([[str(cell) for cell in headers]] if headers else []) + [[str(cell) for cell in row] for row in rows]
     columns = len(table[0])
     widths = [max(len(row[index]) for row in table) for index in range(columns)]
@@ -94,7 +141,19 @@ def rich_table(rows, headers=None) -> RichText:
     if headers:
         lines.insert(1, "─┼─".join("─" * width for width in widths))
 
-    return RichText("<pre>" + html_escape("\n".join(lines), quote=False) + "</pre>")
+    classic = "<pre>" + _esc("\n".join(lines)) + "</pre>"
+    body = []
+
+    if headers:
+        body.append("<tr>" + "".join(f"<th>{_esc(cell)}</th>" for cell in headers) + "</tr>")
+
+    for row in table[1 if headers else 0:]:
+        # Without a header row the first column holds the labels.
+        cells = [(f"<td>{_esc(cell)}</td>" if headers or index else f"<th>{_esc(cell)}</th>") for index, cell in enumerate(row)]
+        body.append("<tr>" + "".join(cells) + "</tr>")
+
+    rich = "<table bordered striped compact>" + "".join(body) + "</table>"
+    return RichText(classic, (("html", classic, rich),))
 
 
 def rich_bar(used: float, total: float, width: int = 10) -> str:
@@ -106,6 +165,7 @@ def rich_bar(used: float, total: float, width: int = 10) -> str:
 
 _RICH_END_MARKS = (".", "!", "?", ":", "…", ",", ";", "،", "؟")
 _RICH_NOT_SYMBOL = set("•-–—*·/<([{\"'#@_")
+_RICH_BULLETS = ("• ", "- ", "– ", "▪ ", "◦ ")
 
 
 def _is_heading(line: str, next_line: str | None) -> bool:
@@ -136,7 +196,7 @@ def _is_heading(line: str, next_line: str | None) -> bool:
 
 
 def auto_rich(text) -> RichText:
-    """Escape a plain text and make its headings bold."""
+    """Escape a plain text and make its headings bold (classic Telegram-HTML)."""
     if isinstance(text, RichText):
         return text
 
@@ -144,23 +204,33 @@ def auto_rich(text) -> RichText:
     out = []
 
     for index, line in enumerate(lines):
-        safe = html_escape(line, quote=False)
+        safe = _esc(line)
         next_line = lines[index + 1] if index + 1 < len(lines) else None
         out.append(f"<b>{safe}</b>" if _is_heading(line, next_line) else safe)
 
-    return RichText("\n".join(out))
+    return RichText("\n".join(out), (("html", "\n".join(out), "\n".join(out)),))
 
 
 def rich_fill(template: str, **values) -> RichText:
     """template.format(**values), where RichText values (tables...) are placed in as they are."""
     marks = {key: f"\x00{key}\x00" for key, value in values.items() if isinstance(value, RichText)}
     plain = {key: marks.get(key, value) for key, value in values.items()}
-    text = auto_rich(template.format(**plain))
+    text = template.format(**plain)
+    parts = []
 
-    for key, mark in marks.items():
-        text = RichText(text.replace(mark, str(values[key])))
+    if marks:
+        pieces = re.split("(\x00[^\x00]*\x00)", text)
+        by_mark = {mark: values[key] for key, mark in marks.items()}
 
-    return text
+        for piece in pieces:
+            if piece in by_mark:
+                parts.extend(by_mark[piece].parts)
+            elif piece:
+                parts.append(("text", piece))
+    else:
+        parts.append(("text", text))
+
+    return _make_rich(parts)
 
 
 def rich_to_plain(text) -> str:
@@ -170,6 +240,61 @@ def rich_to_plain(text) -> str:
         return _html.unescape(re.sub(r"<[^>]+>", "", str(text)))
 
     return str(text)
+
+
+def _rich_blocks(raw: str, headings: bool) -> str:
+    """Plain text -> rich-message HTML: headings, paragraphs (line breaks kept) and bullet lists."""
+    lines = raw.split("\n")
+    out: list[str] = []
+    paragraph: list[str] = []
+    bullets: list[str] = []
+
+    def flush() -> None:
+        if paragraph:
+            out.append("<p>" + "<br>".join(_esc(line) for line in paragraph) + "</p>")
+            paragraph.clear()
+
+        if bullets:
+            out.append("<ul>" + "".join(f"<li>{_esc(item)}</li>" for item in bullets) + "</ul>")
+            bullets.clear()
+
+    for index, line in enumerate(lines):
+        next_line = lines[index + 1] if index + 1 < len(lines) else None
+
+        if not line.strip():
+            flush()
+        elif headings and _is_heading(line, next_line):
+            flush()
+            out.append(f"<h3>{_esc(line.strip())}</h3>")
+        elif line.lstrip().startswith(_RICH_BULLETS):
+            if paragraph:
+                flush()
+            bullets.append(line.lstrip()[2:].strip())
+        else:
+            if bullets:
+                flush()
+            paragraph.append(line.rstrip())
+
+    flush()
+    return "".join(out)
+
+
+def rich_message_html(text) -> str:
+    """The text as the HTML of a native Telegram rich message."""
+    parts = text.parts if isinstance(text, RichText) else (("text", str(text)),)
+    out = []
+
+    for part in parts:
+        kind = part[0]
+
+        if kind == "html":
+            out.append(part[2])
+        elif kind == "bold":
+            out.append(f"<h2>{_esc(part[1].strip())}</h2>")
+        else:
+            out.append(_rich_blocks(part[1], headings=(kind == "text")))
+
+    return "".join(out)
 
 
 _RICH_METHODS = (
@@ -185,27 +310,88 @@ _RICH_METHODS = (
 )
 
 
-def _make_rich_method(original, field: str):
-    names = [name for name in inspect.signature(original).parameters][1:]
+_NATIVE_SEND_KEYS = ("chat_id", "message_thread_id", "disable_notification", "protect_content", "reply_markup",
+                     "reply_parameters", "message_effect_id", "business_connection_id", "allow_paid_broadcast",
+                     "direct_messages_topic_id")
+_NATIVE_EDIT_KEYS = ("chat_id", "message_id", "inline_message_id", "reply_markup", "business_connection_id")
+_NATIVE_TIMEOUTS = ("read_timeout", "write_timeout", "connect_timeout", "pool_timeout")
+_NOT_A_RICH_PROBLEM = ("not modified", "message to edit not found", "message can't be edited", "message_id_invalid",
+                       "chat not found", "query is too old", "message to delete not found")
+
+
+async def _send_native_rich(bot, name: str, kwargs: dict):
+    """sendRichMessage / editMessageText with rich_message (Bot API 10.1+). Raises on any problem."""
+    from telegram import Message as TgMessage
+
+    keys = _NATIVE_SEND_KEYS if name == "send_message" else _NATIVE_EDIT_KEYS
+    api = {key: kwargs[key] for key in keys if kwargs.get(key) is not None}
+    api["rich_message"] = {"html": rich_message_html(kwargs["text"])}
+    timeouts = {key: kwargs[key] for key in _NATIVE_TIMEOUTS if key in kwargs}
+    endpoint = "sendRichMessage" if name == "send_message" else "editMessageText"
+    result = await bot.do_api_request(endpoint, api_kwargs=api, **timeouts)
+    return TgMessage.de_json(result, bot) if isinstance(result, dict) else result
+
+
+def _make_rich_method(original, field: str, name: str = ""):
+    names = [param for param in inspect.signature(original).parameters][1:]
+    native_capable = field == "text" and name in ("send_message", "edit_message_text")
 
     async def wrapper(self, *args, **kwargs):
-        for name, value in zip(names, args):
-            kwargs.setdefault(name, value)
+        for param, value in zip(names, args):
+            kwargs.setdefault(param, value)
 
         text = kwargs.get(field)
 
-        if RICH_TEXT_ENABLED and isinstance(text, str) and text and kwargs.get("parse_mode") in (None, ""):
-            rich_kwargs = dict(kwargs, **{field: auto_rich(text), "parse_mode": "HTML"})
+        if not (RICH_TEXT_ENABLED and isinstance(text, str) and text and kwargs.get("parse_mode") in (None, "")):
+            return await original(self, **kwargs)
 
+        # 1) A native rich message (real tables, headings, lists): text only, no entities/parse mode set.
+        if native_capable and RICH_NATIVE_ENABLED and _rich_native["working"] and not kwargs.get("entities"):
             try:
-                return await original(self, **rich_kwargs)
-            except BadRequest as error:
-                if "parse entities" not in str(error).lower():
+                return await _send_native_rich(self, name, kwargs)
+            except (RetryAfter, Forbidden):
+                raise
+            except InvalidToken as error:
+                # "404 Not Found": this Bot API server doesn't know rich messages yet.
+                _rich_native["working"] = False
+                logger.warning("Native rich messages are not supported by this Bot API server (%s) — using HTML.", error)
+
+                if not _rich_native["reported"]:
+                    _rich_native["reported"] = True
+
+                    with contextlib.suppress(Exception):
+                        await original(
+                            self, chat_id=ADMIN_USER_ID,
+                            text=("⚠️ Native rich messages (Bot API 10.1+) aren't supported by your Bot API server, "
+                                  "so messages are sent as normal formatted text. Update the telegram-bot-api server to switch them on."),
+                        )
+            except TelegramError as error:
+                message = str(error).lower()
+
+                if isinstance(error, TimedOut) or (isinstance(error, NetworkError) and not isinstance(error, BadRequest)):
                     raise
 
-                logger.warning("Rich text refused (%s) — sending it as plain text.", error)
-                kwargs[field] = rich_to_plain(text)
-                kwargs.pop("parse_mode", None)
+                if any(mark in message for mark in _NOT_A_RICH_PROBLEM):
+                    raise
+
+                if "method" in message and ("not found" in message or "unknown" in message):
+                    _rich_native["working"] = False
+                    logger.warning("Native rich messages are not available (%s) — using HTML.", error)
+                else:
+                    logger.warning("Rich message refused (%s) — sending the same text as formatted text.", error)
+
+        # 2) Classic Telegram-HTML (bold headings, <pre> tables) — also the fallback.
+        rich_kwargs = dict(kwargs, **{field: auto_rich(text), "parse_mode": "HTML"})
+
+        try:
+            return await original(self, **rich_kwargs)
+        except BadRequest as error:
+            if "parse entities" not in str(error).lower():
+                raise
+
+            logger.warning("Rich text refused (%s) — sending it as plain text.", error)
+            kwargs[field] = rich_to_plain(text)
+            kwargs.pop("parse_mode", None)
 
         return await original(self, **kwargs)
 
@@ -217,7 +403,7 @@ def install_rich_text() -> None:
         return
 
     for name, field in _RICH_METHODS:
-        setattr(ExtBot, name, _make_rich_method(getattr(ExtBot, name), field))
+        setattr(ExtBot, name, _make_rich_method(getattr(ExtBot, name), field, name))
 
     ExtBot._rich_text_installed = True
 
